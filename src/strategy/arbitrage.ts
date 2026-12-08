@@ -56,11 +56,15 @@ export function keyRateFromBook(keyListings: Listing[], f: ListingFilter): KeyRa
 }
 
 /**
- * Crossed-book arbitrage: find the cheapest seller and the highest buyer for one SKU,
- * and report the pair if buying from one and selling to the other nets at least
- * `minProfitScrap` after valuing any keys involved conservatively.
+ * Crossed-book arbitrage: every seller/buyer pair for one SKU where buying from one and selling
+ * to the other nets at least `minProfitScrap`, after valuing any keys involved conservatively.
+ * Most profitable first; equal profits put the cheaper purchase first. A trader is never paired
+ * with themselves.
+ *
+ * The caller walks the list, so a pair it can't use (too dear, implausibly profitable) doesn't
+ * hide the workable pairs behind it.
  */
-export function findOpportunity(
+export function findOpportunities(
   sku: string,
   listings: Listing[],
   rate: KeyRate,
@@ -68,26 +72,41 @@ export function findOpportunity(
   minProfitScrap: number,
   /** Extra per-listing check, e.g. "we have its trade URL" or "not already traded". */
   usable: (l: Listing) => boolean = () => true,
-): Opportunity | null {
+): Opportunity[] {
   const book = tradable(listings, f).filter((l) => l.sku === sku && usable(l));
+  const sells = book
+    .filter((l) => l.intent === 'sell')
+    .map((l) => ({ l, cost: costInScrap(l.price, rate) }))
+    .sort((a, b) => a.cost - b.cost);
+  const buys = book
+    .filter((l) => l.intent === 'buy')
+    .map((l) => ({ l, proceeds: proceedsInScrap(l.price, rate) }))
+    .sort((a, b) => b.proceeds - a.proceeds);
 
-  let buyFrom: Listing | undefined;
-  let sellTo: Listing | undefined;
-  let cost = Infinity;
-  let proceeds = -Infinity;
-
-  for (const l of book) {
-    if (l.intent === 'sell') {
-      const c = costInScrap(l.price, rate);
-      if (c < cost) [cost, buyFrom] = [c, l];
-    } else {
-      const p = proceedsInScrap(l.price, rate);
-      if (p > proceeds) [proceeds, sellTo] = [p, l];
+  const pairs: Opportunity[] = [];
+  const bestBuy = buys[0];
+  if (!bestBuy) return pairs;
+  for (const s of sells) {
+    // Sellers only get dearer and buyers only get cheaper, so both loops can stop at the floor.
+    if (bestBuy.proceeds - s.cost < minProfitScrap) break;
+    for (const b of buys) {
+      const profit = b.proceeds - s.cost;
+      if (profit < minProfitScrap) break;
+      if (b.l.steamId === s.l.steamId) continue;
+      pairs.push({ sku, buyFrom: s.l, sellTo: b.l, costScrap: s.cost, proceedsScrap: b.proceeds, profitScrap: profit });
     }
   }
+  return pairs.sort((x, y) => y.profitScrap - x.profitScrap || x.costScrap - y.costScrap);
+}
 
-  if (!buyFrom || !sellTo || buyFrom.steamId === sellTo.steamId) return null;
-  const profit = proceeds - cost;
-  if (profit < minProfitScrap) return null;
-  return { sku, buyFrom, sellTo, costScrap: cost, proceedsScrap: proceeds, profitScrap: profit };
+/** The most profitable pair from `findOpportunities`, or null if the book isn't crossed. */
+export function findOpportunity(
+  sku: string,
+  listings: Listing[],
+  rate: KeyRate,
+  f: ListingFilter,
+  minProfitScrap: number,
+  usable: (l: Listing) => boolean = () => true,
+): Opportunity | null {
+  return findOpportunities(sku, listings, rate, f, minProfitScrap, usable)[0] ?? null;
 }

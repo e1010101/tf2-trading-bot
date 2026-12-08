@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { Bot } from '../src/bot.ts';
 import type { Config } from '../src/config.ts';
 import { PaperExecutor } from '../src/execution/executor.ts';
-import { findOpportunity, keyRateFromBook } from '../src/strategy/arbitrage.ts';
+import type { TradeExecutor } from '../src/execution/executor.ts';
+import { findOpportunities, findOpportunity, keyRateFromBook } from '../src/strategy/arbitrage.ts';
 import { KEY_SKU } from '../src/types.ts';
 import type { Listing, MarketDataSource } from '../src/types.ts';
 
@@ -112,8 +113,8 @@ test('falls back to the best seller with trade info, and never buys the same ite
     recordTrade: (t) => records.push(`${t.sellerItemId}:${t.ok}`),
   });
   const ids = async () => (await bot.tick()).executed.map((o) => o.buyFrom.itemId);
-  assert.deepEqual(await ids(), ['k1']);
-  assert.deepEqual(await ids(), ['k2']);
+  // Both sellers with a trade URL are taken in the first scan, and neither is bought again.
+  assert.deepEqual(await ids(), ['k1', 'k2']);
   assert.deepEqual(await ids(), []);
   assert.deepEqual(records, ['k1:true', 'k2:true']);
 });
@@ -140,4 +141,89 @@ test('bot skips trades with implausible profit', async () => {
   const bot = new Bot(cfg, market, new PaperExecutor(cfg.paperStart), { log: (m) => logs.push(m) });
   assert.deepEqual((await bot.tick()).executed, []);
   assert.ok(logs.some((m) => m.includes('probably a buyer wanting a special variant')));
+});
+
+test('ranks every crossed pair, best first, and never pairs a trader with themselves', () => {
+  const book = [
+    l('x', 'sell', 'same', 108),
+    l('x', 'sell', 's2', 109),
+    l('x', 'buy', 'same', 113),
+    l('x', 'buy', 'b2', 112),
+    l('x', 'buy', 'low', 100),
+  ];
+  const pairs = findOpportunities('x', book, rate, filter, 1).map((o) => `${o.buyFrom.steamId}>${o.sellTo.steamId} +${o.profitScrap}`);
+  assert.deepEqual(pairs, ['same>b2 +4', 's2>same +4', 's2>b2 +3']);
+  assert.equal(findOpportunity('x', book, rate, filter, 1)?.sellTo.steamId, 'b2');
+});
+
+const KEY_BOOK = [l(KEY_SKU, 'sell', 'ks', 510), l(KEY_SKU, 'buy', 'kb', 500)];
+
+/** A bot scanning only 'hat', with the key at 500 / 510 scrap. `hat` supplies the hat book on each read. */
+function hatBot(hat: () => Listing[], opts: { executor?: TradeExecutor; start?: { keys: number; scrap: number }; pollIntervalS?: number } = {}) {
+  const start = opts.start ?? { keys: 0, scrap: 5000 };
+  const cfg: Config = {
+    dataSource: 'mock', bptfToken: '', steamId: 'me', watchlist: ['hat'],
+    minProfitScrap: 1, maxProfitPct: 10, maxTradeCostScrap: 100_000, maxListingAgeS: 1e12, dryRun: true,
+    pollIntervalS: opts.pollIntervalS ?? 1,
+    paperStart: start,
+    steam: { accountName: '', password: '', sharedSecret: '', identitySecret: '' },
+  };
+  const market: MarketDataSource = { getListings: async (sku) => (sku === KEY_SKU ? KEY_BOOK : hat()) };
+  const logs: string[] = [];
+  const bot = new Bot(cfg, market, opts.executor ?? new PaperExecutor(start), { log: (m) => logs.push(m) });
+  return { bot, logs };
+}
+
+const trades = (executed: { buyFrom: Listing; sellTo: Listing }[]) => executed.map((o) => `${o.buyFrom.steamId}>${o.sellTo.steamId}`);
+
+test('an implausible buyer does not hide the genuine crossing behind it', async () => {
+  const book = [l('hat', 'sell', 's1', 108), l('hat', 'sell', 's2', 109), l('hat', 'buy', 'variant', 207), l('hat', 'buy', 'b1', 112)];
+  const { bot, logs } = hatBot(() => book);
+  assert.deepEqual(trades((await bot.tick()).executed), ['s1>b1', 's2>b1']);
+  // The buyer is over the cap against both sellers, on both passes; that is explained once.
+  assert.equal(logs.filter((m) => m.includes('probably a buyer wanting a special variant')).length, 1);
+});
+
+test('an implausible buyer is not paired with a dearer seller instead', async () => {
+  // 'dear' to 'variant' is +17 on 190: under the 10% cap, and the best-paying pair left once the
+  // +99 one is refused. But the buyer is no more plausible for a plain item at 190 than at 108.
+  const book = [
+    l('hat', 'sell', 's1', 108),
+    l('hat', 'sell', 's2', 113),
+    l('hat', 'sell', 'dear', 190),
+    l('hat', 'buy', 'variant', 207),
+    l('hat', 'buy', 'b1', 112),
+  ];
+  const { bot } = hatBot(() => book);
+  assert.deepEqual(trades((await bot.tick()).executed), ['s1>b1']);
+});
+
+test('falls back to a seller it can pay', async () => {
+  const book = [l('hat', 'sell', 'wants-key', 0, { price: { keys: 1, scrap: 0 } }), l('hat', 'sell', 's2', 512), l('hat', 'buy', 'b1', 515)];
+  const { bot, logs } = hatBot(() => book, { start: { keys: 0, scrap: 5000 } });
+  assert.deepEqual(trades((await bot.tick()).executed), ['s2>b1']);
+  assert.ok(logs.some((m) => m.includes('cannot pay 1 key')));
+});
+
+test('reads the book again before each further trade', async () => {
+  const full = [l('hat', 'sell', 's1', 108, { itemId: 'i1' }), l('hat', 'sell', 's2', 109, { itemId: 'i2' }), l('hat', 'buy', 'b1', 113)];
+  let reads = 0;
+  // After the first read the buyer has withdrawn, so the second seller must not be bought.
+  const { bot } = hatBot(() => (reads++ === 0 ? full : full.filter((x) => x.intent === 'sell')));
+  assert.deepEqual(trades((await bot.tick()).executed), ['s1>b1']);
+  assert.equal(reads, 2);
+});
+
+test('a failed attempt ends the item\'s turn until the next scan', async () => {
+  const book = [l('hat', 'sell', 's1', 108, { itemId: 'i1' }), l('hat', 'sell', 's2', 109, { itemId: 'i2' }), l('hat', 'buy', 'b1', 113)];
+  const attempted: (string | undefined)[] = [];
+  const executor: TradeExecutor = {
+    getHoldings: async () => ({ keys: 0, scrap: 5000 }),
+    execute: async (opp) => (attempted.push(opp.buyFrom.itemId), { ok: false, reason: 'leg 2 declined; item held in backpack' }),
+  };
+  const { bot } = hatBot(() => book, { executor });
+  assert.deepEqual((await bot.tick()).executed, []);
+  assert.deepEqual(attempted, ['i1']);
+  await bot.tick();
+  assert.deepEqual(attempted, ['i1', 'i2']);
 });

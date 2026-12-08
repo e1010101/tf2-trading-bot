@@ -7,6 +7,13 @@ Scaffold for a bot that grows a TF2 backpack's value by arbitraging the key/meta
 For each SKU on the watchlist the bot looks for a **crossed book**: an automated seller whose
 price is below an automated buyer's price. It buys from the first and sells to the second.
 
+When several pairs are crossed it takes the most profitable one that passes the risk controls,
+so one unusable listing (an implausibly high buyer, a seller asking for keys the bot doesn't
+hold) doesn't block the pairs behind it. A buyer whose best pair is over `MAX_PROFIT_PCT` is
+ignored for that pass rather than matched with a dearer seller. After a fill it reads that
+item's book again and repeats until nothing crossed is left. A failed attempt ends the item's
+turn until the next scan.
+
 - All metal is integer scrap (1 ref = 9 scrap), so there are no `.11` rounding errors.
 - The key/metal rate comes from the key book itself. Keys we spend are valued at the lowest
   sell price, keys we receive at the highest buy price, so the key spread can never be
