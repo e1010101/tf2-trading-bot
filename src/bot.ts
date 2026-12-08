@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Config } from './config.ts';
 import { canAfford, formatPrice, formatRef, holdingsValueScrap } from './currency.ts';
 import type { TradeExecutor } from './execution/executor.ts';
@@ -199,10 +200,9 @@ export class Bot {
       } catch (err) {
         this.#log(`tick failed: ${err instanceof Error ? err.message : String(err)}`);
       }
-      await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, this.#cfg.pollIntervalS * 1000);
-        signal.addEventListener('abort', () => (clearTimeout(t), resolve()), { once: true });
-      });
+      // Rejects when aborted, which is how the wait is cut short. Unlike a hand-rolled timer with
+      // an abort listener, this removes its listener once the wait is over.
+      await sleep(this.#cfg.pollIntervalS * 1000, undefined, { signal }).catch(() => {});
     }
   }
 }
