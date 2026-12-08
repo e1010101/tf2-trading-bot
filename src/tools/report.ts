@@ -46,6 +46,14 @@ for (const dryRun of [true, false]) {
             .join(', '),
       );
     }
+    const days = count((t) => t.time.slice(0, 10));
+    if (days.size > 1) {
+      console.log('  by day (UTC):');
+      for (const [day, n] of [...days.entries()].sort()) {
+        const p = ok.filter((t) => t.time.startsWith(day)).reduce((s, t) => s + t.profitScrap, 0);
+        console.log(`    ${day}: ${String(n).padStart(3)} trades, ${formatRef(p)}`);
+      }
+    }
     const buyers = count((t) => t.buyer);
     const sellers = count((t) => t.seller);
     const top = [...buyers.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
