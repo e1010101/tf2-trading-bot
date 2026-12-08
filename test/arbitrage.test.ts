@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { test } from 'node:test';
 import { Bot } from '../src/bot.ts';
 import type { Config } from '../src/config.ts';
@@ -226,4 +227,31 @@ test('a failed attempt ends the item\'s turn until the next scan', async () => {
   assert.deepEqual(attempted, ['i1']);
   await bot.tick();
   assert.deepEqual(attempted, ['i1', 'i2']);
+});
+
+test('the polling loop leaves no abort listeners behind', async () => {
+  let reads = 0;
+  const { bot } = hatBot(() => (reads++, []), { pollIntervalS: 0.001 });
+  const ac = new AbortController();
+  const done = bot.run(ac.signal);
+  try {
+    while (reads < 20) await new Promise((r) => setTimeout(r, 2));
+    assert.ok(getEventListeners(ac.signal, 'abort').length <= 1);
+  } finally {
+    // Stop the loop even when the assertion fails, or the test run never ends.
+    ac.abort();
+    await done;
+  }
+});
+
+test('abort cuts the wait between scans short', async () => {
+  let reads = 0;
+  const { bot } = hatBot(() => (reads++, []), { pollIntervalS: 5 });
+  const ac = new AbortController();
+  const done = bot.run(ac.signal).then(() => 'stopped');
+  while (reads < 1) await new Promise((r) => setTimeout(r, 2));
+  ac.abort();
+  const late = new Promise<string>((r) => setTimeout(r, 1000, 'still waiting').unref());
+  assert.equal(await Promise.race([done, late]), 'stopped');
+  assert.equal(reads, 1);
 });

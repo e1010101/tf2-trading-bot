@@ -81,12 +81,15 @@ export class TradeUrlBook {
           // Ignore malformed frames.
         }
       });
+      const closeOnAbort = () => ws.close();
       ws.addEventListener('close', () => {
+        // Each reconnect makes a new socket; don't leave the dead one's listener on the signal.
+        signal.removeEventListener('abort', closeOnAbort);
         if (signal.aborted) return;
         setTimeout(connect, delay);
         delay = Math.min(delay * 2, 60_000);
       });
-      signal.addEventListener('abort', () => ws.close(), { once: true });
+      signal.addEventListener('abort', closeOnAbort, { once: true });
     };
     connect();
 
